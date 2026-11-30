@@ -38,7 +38,7 @@ class ModelNotFound(Exception):
     pass
 
 
-def _get(url: str, timeout: float = 4) -> bytes:
+def _get(url: str, timeout: float = 10) -> bytes:
     with urllib.request.urlopen(url, timeout=timeout) as response:
         return response.read()
 
@@ -91,7 +91,7 @@ def load(name: str, version: str) -> tuple[Any, list[str]]:
         base = _artifact_base(source, run_id)
         files = {}
         for artifact in ("manifest.json", "schema.json", "pipeline.joblib"):
-            files[artifact] = _get(base.rstrip("/") + "/" + artifact, timeout=10)
+            files[artifact] = _get(base.rstrip("/") + "/" + artifact, timeout=30)
     except ModelNotFound:
         raise
     except (OSError, ValueError) as error:

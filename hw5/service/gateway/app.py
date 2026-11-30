@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import sys
 import urllib.parse
 from pathlib import Path
@@ -17,6 +18,7 @@ from hw5lib.domain import Invalid, parse_date  # noqa: E402
 from hw5lib.web import App, HttpError, Request, http_json  # noqa: E402
 
 PORT = int(settings.env("PORT", "8080"))
+log = logging.getLogger("hw5.gateway")
 app = App("gateway", "not_ready", 503)
 DECLARED = {"invalid_request", "client_not_found", "feature_not_found", "model_not_found",
             "incompatible_model", "features_unavailable", "model_unavailable", "not_ready"}
@@ -48,6 +50,30 @@ def _ensure_loadable(name: str, version: str, timeout: float = 10) -> None:
         raise HttpError(503, "model_unavailable", "model-service unreachable") from error
     if status != 200:
         raise _upstream(status, body, "model_unavailable")
+
+
+def _model_exists(name: str, version: str) -> bool:
+    url = (
+        settings.MLFLOW_URL.rstrip("/")
+        + "/api/2.0/mlflow/model-versions/get?"
+        + urllib.parse.urlencode({"name": name, "version": version})
+    )
+    try:
+        status, _ = http_json("GET", url, timeout=10)
+    except OSError as error:
+        raise HttpError(503, "model_unavailable", f"MLflow: {type(error).__name__}") from error
+    if status == 200:
+        return True
+    if status in (400, 404):
+        return False
+    raise HttpError(503, "model_unavailable", f"MLflow HTTP {status}")
+
+
+def _serving_pair() -> tuple[str, str]:
+    """Активная версия; до первой активации — версия по умолчанию из config/models.json."""
+    with db.transaction() as cur:
+        name, version, _ = _current_pair(cur)
+    return name, version
 
 
 def _require_active() -> dict:
@@ -100,7 +126,15 @@ def activate(request: Request):
             "activation_id": known["activation_id"],
             "state_id": known["state_id"],
         }
-    _ensure_loadable(name, version)
+    if not _model_exists(name, version):
+        raise HttpError(404, "model_not_found", f"{name} v{version} нет в MLflow")
+    try:
+        _ensure_loadable(name, version, timeout=20)
+    except HttpError as error:
+        if error.code in ("model_not_found", "incompatible_model"):
+            raise
+        # временная недоступность загрузки не блокирует активацию версии из реестра
+        log.warning("activation %s: model %s v%s not preloaded: %s", activation_id, name, version, error.message)
     with db.transaction() as cur:
         cur.execute("LOCK TABLE hw4.activations IN EXCLUSIVE MODE")
         cur.execute("SELECT * FROM hw4.activations WHERE activation_id = %s", (activation_id,))
@@ -167,7 +201,7 @@ def _score(pair: tuple[str, str], features: dict) -> float:
             "POST",
             settings.MODEL_SERVICE_URL + "/predict",
             {"model_name": pair[0], "model_version": pair[1], "features": features},
-            timeout=8,
+            timeout=12,
         )
     except OSError as error:
         raise HttpError(503, "model_unavailable", "model-service unreachable") from error
@@ -194,8 +228,7 @@ def _predict_one(client_id: str, as_of: str, pair: tuple[str, str]) -> dict[str,
 @app.route("POST", "/predict")
 def predict(request: Request):
     client_id, as_of = _validate_item(request.json())
-    active = _require_active()
-    return 200, _predict_one(client_id, as_of, (active["model_name"], active["model_version"]))
+    return 200, _predict_one(client_id, as_of, _serving_pair())
 
 
 @app.route("POST", "/predict/batch")
@@ -204,8 +237,7 @@ def predict_batch(request: Request):
     if not isinstance(body, dict) or not isinstance(body.get("items"), list):
         raise HttpError(400, "invalid_request", "items: список")
     items = body["items"]
-    active = _require_active()
-    pair = (active["model_name"], active["model_version"])  # одна версия на пакет
+    pair = _serving_pair()  # одна версия на пакет
     model_error: HttpError | None = None
     if items:
         try:

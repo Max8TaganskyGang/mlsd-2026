@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import os
@@ -24,6 +25,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "common"))
 
@@ -47,7 +49,8 @@ log = logging.getLogger("hw5.worker")
 
 CONSUMER = settings.env("HW5_CONSUMER", "stream-worker")
 PORT = int(settings.env("PORT", "8083"))
-MODEL_TIMEOUT = float(settings.env("HW5_MODEL_TIMEOUT", "3"))
+MODEL_CONNECT_TIMEOUT = float(settings.env("HW5_MODEL_CONNECT_TIMEOUT", "2"))
+MODEL_TIMEOUT = float(settings.env("HW5_MODEL_TIMEOUT", "60"))
 RETRY_SECONDS = float(settings.env("HW5_RETRY_SECONDS", "1"))
 POINTS_EVENT = {"after_state_write"}
 POINTS_REQUEST = {"after_choice_write", "after_result_write_before_ack"}
@@ -56,6 +59,23 @@ ALL_POINTS = {"after_receive"} | POINTS_EVENT | POINTS_REQUEST
 
 def utc_now() -> str:
     return monitoring.utc_now_iso()
+
+
+def call_model(pair: tuple[str, str], features: dict) -> tuple[int, Any]:
+    """POST model-service /predict: короткий таймаут соединения (блокировка сети
+    не останавливает поток надолго), длинный — на ответ (загрузка из MLflow)."""
+    parts = urlsplit(settings.MODEL_SERVICE_URL)
+    conn = http.client.HTTPConnection(parts.hostname, parts.port or 80, timeout=MODEL_CONNECT_TIMEOUT)
+    try:
+        conn.connect()
+        conn.sock.settimeout(MODEL_TIMEOUT)
+        payload = json.dumps({"model_name": pair[0], "model_version": pair[1], "features": features})
+        conn.request("POST", "/predict", body=payload, headers={"Content-Type": "application/json"})
+        response = conn.getresponse()
+        raw = response.read()
+        return response.status, json.loads(raw.decode("utf-8")) if raw else None
+    finally:
+        conn.close()
 
 
 # --------------------------------------------------------------------- pause
@@ -478,13 +498,8 @@ class Worker:
 
         features = choice["features"]
         try:
-            status, body = http_json(
-                "POST",
-                settings.MODEL_SERVICE_URL + "/predict",
-                {"model_name": pair[0], "model_version": pair[1], "features": features},
-                timeout=MODEL_TIMEOUT,
-            )
-        except OSError as error:
+            status, body = call_model(pair, features)
+        except (OSError, http.client.HTTPException, ValueError) as error:
             self._defer(request_id, entry_id, f"model-service unreachable: {error}")
             return
         if status != 200 or not isinstance(body, dict) or not isinstance(body.get("probability"), (int, float)):

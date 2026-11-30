@@ -82,7 +82,8 @@ curl -s -X POST http://127.0.0.1:8080/admin/activate -H 'Content-Type: applicati
 | `FEATURE_SERVICE_URL` | gateway | `http://feature-service:8081` | признаки HW4 |
 | `HW5_INPUT_PATH` | stream-worker, monitor, feature-build | `/input` | откуда читать `request.json` |
 | `HW5_CONSUMER` | stream-worker | `stream-worker` | имя потребителя в группе |
-| `HW5_MODEL_TIMEOUT` | stream-worker | `3` | таймаут вызова модели, с |
+| `HW5_MODEL_CONNECT_TIMEOUT` | stream-worker | `2` | таймаут соединения с model-service, с |
+| `HW5_MODEL_TIMEOUT` | stream-worker | `60` | таймаут ответа model-service, с |
 | `HW5_RETRY_SECONDS` | stream-worker | `1` | пауза между попытками для ожидающих заданий, с |
 | `S3_ENDPOINT`, `S3_ACCESS_KEY`, `S3_SECRET_KEY` | offline, mlflow | seaweedfs, `hw5-local` | S3 seaweedfs (локальные учётные данные) |
 | `MLFLOW_ARTIFACTS_DESTINATION` | mlflow | `s3://hw4/mlflow` | хранилище артефактов MLflow |

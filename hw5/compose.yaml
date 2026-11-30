@@ -254,7 +254,7 @@ services:
       AWS_DEFAULT_REGION: us-east-1
       MLFLOW_REGISTER_URI: http://127.0.0.1:5000
       HW5_MODELS_DIR: /models
-      MLFLOW_WORKERS: "2"
+      MLFLOW_WORKERS: "4"
     volumes:
       - ./models:/models:ro
     depends_on:
