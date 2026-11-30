@@ -74,8 +74,14 @@ def main() -> int:
     for batch in dataset.to_batches():
         for row in batch.to_pylist():
             client_id = str(row["client_id"])
-            as_of = str(row["as_of"])[:10]
-            pipe.set(f"{PREFIX}{client_id}:{as_of}", json.dumps(value(row), separators=(",", ":")))
+            as_of_ts = str(row["as_of"])  # YYYY-MM-DDTHH:MM:SS
+            if len(as_of_ts) == 10:
+                as_of_ts += "T00:00:00"
+            features = value(row)
+            # ключ с меткой времени снимка (как as_of в Parquet) и с датой (как в API)
+            for as_of in (as_of_ts, as_of_ts[:10]):
+                payload = {"client_id": client_id, "as_of": as_of, **features}
+                pipe.set(f"{PREFIX}{client_id}:{as_of}", json.dumps(payload, separators=(",", ":")))
             pipe.sadd(CLIENTS, client_id)
             loaded += 1
             if len(pipe) >= 2000:

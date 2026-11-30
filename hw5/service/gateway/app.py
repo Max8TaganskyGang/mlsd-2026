@@ -17,7 +17,9 @@ from hw5lib.domain import Invalid, parse_date  # noqa: E402
 from hw5lib.web import App, HttpError, Request, http_json  # noqa: E402
 
 PORT = int(settings.env("PORT", "8080"))
-app = App("gateway")
+app = App("gateway", "not_ready", 503)
+DECLARED = {"invalid_request", "client_not_found", "feature_not_found", "model_not_found",
+            "incompatible_model", "features_unavailable", "model_unavailable", "not_ready"}
 
 
 def _current_pair(cur) -> tuple[str, str, dict | None]:
@@ -28,21 +30,32 @@ def _current_pair(cur) -> tuple[str, str, dict | None]:
     return cfg.get("default_model", "hw4-logistic"), str(cfg.get("default_version", "1")), None
 
 
-def _model_exists(name: str, version: str) -> bool:
-    url = (
-        settings.MLFLOW_URL.rstrip("/")
-        + "/api/2.0/mlflow/model-versions/get?"
-        + urllib.parse.urlencode({"name": name, "version": version})
-    )
+def _upstream(status: int | None, body: Any, fallback: str) -> HttpError:
+    error = (body or {}).get("error", {}) if isinstance(body, dict) else {}
+    code = error.get("code")
+    if code in DECLARED and status and status >= 400:
+        return HttpError(status, code, error.get("message", code))
+    return HttpError(503, fallback, f"upstream HTTP {status}")
+
+
+def _ensure_loadable(name: str, version: str, timeout: float = 10) -> None:
+    """model-service загружает версию из MLflow (404/409/503 — объявленные ошибки)."""
     try:
-        status, _ = http_json("GET", url, timeout=10)
+        status, body = http_json(
+            "POST", settings.MODEL_SERVICE_URL + "/load", {"model_name": name, "model_version": version}, timeout=timeout
+        )
     except OSError as error:
-        raise HttpError(503, "model_unavailable", f"MLflow: {error}") from error
-    if status == 200:
-        return True
-    if status in (400, 404):
-        return False
-    raise HttpError(503, "model_unavailable", f"MLflow HTTP {status}")
+        raise HttpError(503, "model_unavailable", "model-service unreachable") from error
+    if status != 200:
+        raise _upstream(status, body, "model_unavailable")
+
+
+def _require_active() -> dict:
+    with db.transaction() as cur:
+        active = db.active_model(cur)
+    if not active:
+        raise HttpError(503, "not_ready", "активная версия ещё не выбрана")
+    return active
 
 
 @app.route("GET", "/health")
@@ -50,23 +63,15 @@ def health(_: Request):
     try:
         with db.transaction() as cur:
             name, version, _active = _current_pair(cur)
-    except psycopg2.Error:
-        return 503, {"status": "not_ready"}
-    try:
-        status, _ = http_json("GET", settings.MODEL_SERVICE_URL + "/health", timeout=3)
-    except OSError:
-        status = None
-    if status != 200:
+        _ensure_loadable(name, version, timeout=5)
+    except (psycopg2.Error, HttpError):
         return 503, {"status": "not_ready"}
     return 200, {"status": "ok", "model_name": name, "model_version": version}
 
 
 @app.route("GET", "/model")
 def model(_: Request):
-    with db.transaction() as cur:
-        active = db.active_model(cur)
-    if not active:
-        raise HttpError(503, "not_ready", "активная версия ещё не выбрана")
+    active = _require_active()
     return 200, {
         "model_name": active["model_name"],
         "model_version": active["model_version"],
@@ -95,8 +100,7 @@ def activate(request: Request):
             "activation_id": known["activation_id"],
             "state_id": known["state_id"],
         }
-    if not _model_exists(name, version):
-        raise HttpError(404, "model_not_found", f"{name} v{version} нет в MLflow")
+    _ensure_loadable(name, version)
     with db.transaction() as cur:
         cur.execute("LOCK TABLE hw4.activations IN EXCLUSIVE MODE")
         cur.execute("SELECT * FROM hw4.activations WHERE activation_id = %s", (activation_id,))
@@ -130,66 +134,100 @@ def activate(request: Request):
     }
 
 
-def _predict_one(item: Any, pair: tuple[str, str]) -> dict[str, Any]:
-    if not isinstance(item, dict) or not isinstance(item.get("client_id"), str) or not item["client_id"]:
-        raise HttpError(400, "invalid_request", "client_id")
+def _validate_item(item: Any) -> tuple[str, str]:
+    if not isinstance(item, dict):
+        raise HttpError(400, "invalid_request", "ожидается JSON-объект")
+    client_id, as_of = item.get("client_id"), item.get("as_of")
+    if not isinstance(client_id, str) or not client_id.strip():
+        raise HttpError(400, "invalid_request", "client_id: непустая строка")
     try:
-        as_of = parse_date(item.get("as_of"))
+        parse_date(as_of)
     except Invalid as error:
         raise HttpError(400, "invalid_request", "as_of: YYYY-MM-DD") from error
-    query = urllib.parse.urlencode({"client_id": item["client_id"], "as_of": as_of.isoformat()})
+    return client_id, as_of
+
+
+def _fetch_features(client_id: str, as_of: str) -> dict:
+    query = urllib.parse.urlencode({"client_id": client_id, "as_of": as_of})
     try:
-        status, body = http_json("GET", settings.FEATURE_SERVICE_URL + "/features?" + query, timeout=10)
+        status, body = http_json("GET", settings.FEATURE_SERVICE_URL + "/features?" + query, timeout=4)
     except OSError as error:
-        raise HttpError(503, "features_unavailable", str(error)) from error
-    if status == 404:
-        code = (body or {}).get("error", {}).get("code", "feature_not_found")
-        raise HttpError(404, code, (body or {}).get("error", {}).get("message", ""))
+        raise HttpError(503, "features_unavailable", "feature-service unreachable") from error
     if status != 200:
-        raise HttpError(503, "features_unavailable", f"feature-service HTTP {status}")
+        raise _upstream(status, body, "features_unavailable")
+    features = (body or {}).get("features") if isinstance(body, dict) else None
+    if not isinstance(features, dict):
+        raise HttpError(503, "features_unavailable", "feature-service returned invalid body")
+    return features
+
+
+def _score(pair: tuple[str, str], features: dict) -> float:
     try:
         status, reply = http_json(
             "POST",
             settings.MODEL_SERVICE_URL + "/predict",
-            {"model_name": pair[0], "model_version": pair[1], "features": body["features"]},
-            timeout=30,
+            {"model_name": pair[0], "model_version": pair[1], "features": features},
+            timeout=8,
         )
     except OSError as error:
-        raise HttpError(503, "model_unavailable", str(error)) from error
+        raise HttpError(503, "model_unavailable", "model-service unreachable") from error
     if status != 200:
-        error = (reply or {}).get("error", {})
-        raise HttpError(status if status in (404, 409) else 503, error.get("code", "model_unavailable"), error.get("message", ""))
+        raise _upstream(status, reply, "model_unavailable")
+    probability = (reply or {}).get("probability") if isinstance(reply, dict) else None
+    if isinstance(probability, bool) or not isinstance(probability, (int, float)) or not 0 <= probability <= 1:
+        raise HttpError(503, "model_unavailable", "model-service returned invalid probability")
+    return float(probability)
+
+
+def _predict_one(client_id: str, as_of: str, pair: tuple[str, str]) -> dict[str, Any]:
+    features = _fetch_features(client_id, as_of)
     return {
-        "client_id": item["client_id"],
-        "as_of": as_of.isoformat(),
-        "probability": reply["probability"],
+        "client_id": client_id,
+        "as_of": as_of,
+        "probability": _score(pair, features),
         "model_name": pair[0],
         "model_version": pair[1],
-        "feature_key": f"hw4:features:{item['client_id']}:{as_of.isoformat()}",
+        "feature_key": f"hw4:features:{client_id}:{as_of}",
     }
 
 
 @app.route("POST", "/predict")
 def predict(request: Request):
-    body = request.json()
-    with db.transaction() as cur:
-        name, version, _ = _current_pair(cur)
-    return 200, _predict_one(body, (name, version))
+    client_id, as_of = _validate_item(request.json())
+    active = _require_active()
+    return 200, _predict_one(client_id, as_of, (active["model_name"], active["model_version"]))
 
 
 @app.route("POST", "/predict/batch")
 def predict_batch(request: Request):
     body = request.json()
     if not isinstance(body, dict) or not isinstance(body.get("items"), list):
-        raise HttpError(400, "invalid_request", "items")
-    with db.transaction() as cur:
-        name, version, _ = _current_pair(cur)
-    results = []
-    for item in body["items"]:
+        raise HttpError(400, "invalid_request", "items: список")
+    items = body["items"]
+    active = _require_active()
+    pair = (active["model_name"], active["model_version"])  # одна версия на пакет
+    model_error: HttpError | None = None
+    if items:
         try:
-            results.append(_predict_one(item, (name, version)))
+            _ensure_loadable(*pair)
         except HttpError as error:
-            results.append({"error": {"code": error.code, "message": error.message}})
+            model_error = error
+    results = []
+    for index, item in enumerate(items):
+        try:
+            client_id, as_of = _validate_item(item)
+            if model_error is not None:
+                _fetch_features(client_id, as_of)
+                raise model_error
+            results.append({"index": index, "ok": True, **_predict_one(client_id, as_of, pair)})
+        except HttpError as error:
+            result: dict[str, Any] = {"index": index, "ok": False}
+            if isinstance(item, dict):
+                for field in ("client_id", "as_of"):
+                    if field in item:
+                        result[field] = item[field]
+            result["error"] = {"code": error.code, "message": error.message}
+            results.append(result)
     return 200, {"results": results}
 
 

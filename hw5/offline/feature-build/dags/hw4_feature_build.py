@@ -16,6 +16,7 @@ from airflow.operators.python import get_current_context
 BUCKET = os.environ.get("HW4_BUCKET", "hw4")
 INPUT_KEY = "input/history.csv.gz"
 OUTPUT_KEY = "offline/features/features.parquet"
+SPARK_KEY = "offline/features/_spark"
 SPARK_JOB = os.environ.get("HW4_SPARK_JOB", "/opt/airflow/spark_jobs/hw4_features.py")
 
 
@@ -54,34 +55,56 @@ def hw4_feature_build():
     @task
     def build_features(snapshots: list[str]) -> str:
         client = s3_client()
-        pages = client.get_paginator("list_objects_v2").paginate(Bucket=BUCKET, Prefix=OUTPUT_KEY + "/")
-        for page in pages:
-            objects = [{"Key": item["Key"]} for item in page.get("Contents", [])]
-            if objects:
-                client.delete_objects(Bucket=BUCKET, Delete={"Objects": objects})
+        for prefix in (SPARK_KEY + "/", OUTPUT_KEY + "/"):
+            pages = client.get_paginator("list_objects_v2").paginate(Bucket=BUCKET, Prefix=prefix)
+            for page in pages:
+                objects = [{"Key": item["Key"]} for item in page.get("Contents", [])]
+                if objects:
+                    client.delete_objects(Bucket=BUCKET, Delete={"Objects": objects})
         subprocess.run(
             [
                 "python",
                 SPARK_JOB,
                 "--input", f"s3a://{BUCKET}/{INPUT_KEY}",
-                "--output", f"s3a://{BUCKET}/{OUTPUT_KEY}",
+                "--output", f"s3a://{BUCKET}/{SPARK_KEY}",
                 "--snapshots", ",".join(snapshots),
             ],
             check=True,
         )
-        return f"s3://{BUCKET}/{OUTPUT_KEY}"
+        return SPARK_KEY
 
     @task
-    def verify_output(uri: str) -> int:
-        client = s3_client()
-        listing = client.list_objects_v2(Bucket=BUCKET, Prefix=OUTPUT_KEY + "/")
-        parts = [o["Key"] for o in listing.get("Contents", []) if o["Key"].endswith(".parquet")]
-        if not parts:
-            raise RuntimeError(f"no parquet parts under {uri}")
-        print(f"{uri}: {len(parts)} parquet part(s)")
-        return len(parts)
+    def publish_parquet(spark_key: str) -> int:
+        """Части Spark → один файл s3://hw4/offline/features/features.parquet."""
+        import io
 
-    verify_output(build_features(check_input()))
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        client = s3_client()
+        listing = client.list_objects_v2(Bucket=BUCKET, Prefix=spark_key + "/")
+        parts = sorted(o["Key"] for o in listing.get("Contents", []) if o["Key"].endswith(".parquet"))
+        if not parts:
+            raise RuntimeError(f"no parquet parts under s3://{BUCKET}/{spark_key}")
+        tables = []
+        for key in parts:
+            body = client.get_object(Bucket=BUCKET, Key=key)["Body"].read()
+            tables.append(pq.read_table(io.BytesIO(body)))
+        table = pa.concat_tables(tables).sort_by([("as_of", "ascending"), ("client_id", "ascending")])
+        sink = io.BytesIO()
+        pq.write_table(table.replace_schema_metadata(None), sink)
+        client.put_object(Bucket=BUCKET, Key=OUTPUT_KEY, Body=sink.getvalue())
+        print(f"s3://{BUCKET}/{OUTPUT_KEY}: {table.num_rows} rows, schema={table.schema}")
+        return table.num_rows
+
+    @task
+    def verify_output(rows: int) -> int:
+        head = s3_client().head_object(Bucket=BUCKET, Key=OUTPUT_KEY)
+        if rows <= 0 or head["ContentLength"] <= 0:
+            raise RuntimeError("features.parquet is empty")
+        return rows
+
+    verify_output(publish_parquet(build_features(check_input())))
 
 
 hw4_feature_build()

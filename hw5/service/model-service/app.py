@@ -38,7 +38,7 @@ class ModelNotFound(Exception):
     pass
 
 
-def _get(url: str, timeout: float = 10) -> bytes:
+def _get(url: str, timeout: float = 4) -> bytes:
     with urllib.request.urlopen(url, timeout=timeout) as response:
         return response.read()
 
@@ -67,54 +67,101 @@ def _artifact_base(source: str, run_id: str | None) -> str:
     raise ModelNotFound(f"unsupported artifact source {source}")
 
 
+def _resolve(name: str, version: str) -> tuple[str, str | None]:
+    """Каждый запрос сверяется с реестром MLflow: версия → (source, run_id)."""
+    try:
+        reply = _mlflow_json("/api/2.0/mlflow/model-versions/get", name=name, version=version)
+    except ModelNotFound:
+        raise
+    except (OSError, ValueError) as error:
+        raise HttpError(503, "model_unavailable", f"MLflow unreachable: {type(error).__name__}") from error
+    info = reply.get("model_version") or {}
+    if not info or not info.get("source"):
+        raise ModelNotFound(f"{name} v{version}")
+    return info["source"], info.get("run_id")
+
+
 def load(name: str, version: str) -> tuple[Any, list[str]]:
-    key = (name, version)
+    source, run_id = _resolve(name, version)
+    key = (name, version, source)
     with _lock:
         if key in _cache:
             return _cache[key]
-        reply = _mlflow_json("/api/2.0/mlflow/model-versions/get", name=name, version=version)
-        info = reply.get("model_version") or {}
-        if not info:
-            raise ModelNotFound(f"{name} v{version}")
-        base = _artifact_base(info["source"], info.get("run_id"))
+    try:
+        base = _artifact_base(source, run_id)
         files = {}
         for artifact in ("manifest.json", "schema.json", "pipeline.joblib"):
-            files[artifact] = _get(base.rstrip("/") + "/" + artifact, timeout=60)
+            files[artifact] = _get(base.rstrip("/") + "/" + artifact, timeout=10)
+    except ModelNotFound:
+        raise
+    except (OSError, ValueError) as error:
+        raise HttpError(503, "model_unavailable", f"cannot download artifacts: {type(error).__name__}") from error
+    try:
         manifest = json.loads(files["manifest.json"])
-        for artifact, meta in (manifest.get("files") or {}).items():
-            if artifact in files and hashlib.sha256(files[artifact]).hexdigest() != meta.get("sha256"):
-                raise RuntimeError(f"sha256 mismatch: {name} v{version} {artifact}")
+        covered = manifest.get("files") or {}
+    except ValueError as error:
+        raise HttpError(503, "model_unavailable", "manifest.json is malformed") from error
+    for artifact in ("pipeline.joblib", "schema.json"):
+        meta = covered.get(artifact)
+        if not isinstance(meta, dict) or hashlib.sha256(files[artifact]).hexdigest() != meta.get("sha256"):
+            raise HttpError(503, "model_unavailable", f"{artifact} does not match manifest sha256")
+    try:
         schema = json.loads(files["schema.json"])
-        target = CACHE_DIR / name / version
-        target.mkdir(parents=True, exist_ok=True)
-        (target / "pipeline.joblib").write_bytes(files["pipeline.joblib"])
-        pipeline = joblib.load(target / "pipeline.joblib")
         order = list(schema.get("feature_order") or [])
+    except (ValueError, AttributeError) as error:
+        raise HttpError(409, "incompatible_model", "schema.json is malformed") from error
+    if order != FEATURES:
+        raise HttpError(409, "incompatible_model", f"model schema {order} does not match served features")
+    target = CACHE_DIR / name / version
+    target.mkdir(parents=True, exist_ok=True)
+    (target / "pipeline.joblib").write_bytes(files["pipeline.joblib"])
+    try:
+        pipeline = joblib.load(target / "pipeline.joblib")
+    except Exception as error:  # noqa: BLE001
+        raise HttpError(503, "model_unavailable", f"cannot load pipeline: {type(error).__name__}") from error
+    with _lock:
         _cache[key] = (pipeline, order)
-        log.info("loaded %s v%s from MLflow (%s)", name, version, base)
-        return _cache[key]
+    log.info("loaded %s v%s from MLflow (%s)", name, version, source)
+    return pipeline, order
+
+
+def _load_or_raise(name: str, version: str) -> tuple[Any, list[str]]:
+    try:
+        return load(name, version)
+    except ModelNotFound as error:
+        raise HttpError(404, "model_not_found", f"нет модели {name} v{version} в MLflow") from error
 
 
 def predict(name: str, version: str, features: dict) -> float:
-    try:
-        pipeline, order = load(name, version)
-    except ModelNotFound as error:
-        raise HttpError(404, "model_not_found", str(error)) from error
-    except (OSError, urllib.error.URLError, ValueError) as error:
-        raise HttpError(503, "model_unavailable", f"MLflow: {error}") from error
-    if order != FEATURES:
-        raise HttpError(409, "incompatible_model", f"schema {order} != {FEATURES}")
+    pipeline, order = _load_or_raise(name, version)
     if not isinstance(features, dict) or set(FEATURES) - set(features):
         raise HttpError(409, "incompatible_model", "признаки не совпадают со схемой модели")
     try:
         row = np.array([[float(features[name]) for name in order]], dtype="float64")
     except (TypeError, ValueError) as error:
-        raise HttpError(400, "invalid_request", "нечисловой признак") from error
-    return float(pipeline.predict_proba(row)[0, 1])
+        raise HttpError(409, "incompatible_model", "признаки не приводятся к числам") from error
+    try:
+        probability = float(pipeline.predict_proba(row)[0, 1])
+    except Exception as error:  # noqa: BLE001
+        raise HttpError(503, "model_unavailable", f"model failed to predict: {type(error).__name__}") from error
+    if not 0.0 <= probability <= 1.0:
+        raise HttpError(503, "model_unavailable", "model produced invalid probability")
+    return probability
+
+
+def _model_ref(body: Any) -> tuple[str, str]:
+    if not isinstance(body, dict):
+        raise HttpError(400, "invalid_request", "ожидается объект")
+    name, version = body.get("model_name"), body.get("model_version")
+    if isinstance(version, int) and not isinstance(version, bool):
+        version = str(version)
+    if not isinstance(name, str) or not name or not isinstance(version, str) or not version:
+        raise HttpError(400, "invalid_request", "model_name/model_version")
+    return name, version
 
 
 def build_app() -> App:
-    app = App("model-service")
+    app = App("model-service", "model_unavailable", 503)
 
     @app.route("GET", "/health")
     def health(_: Request):
@@ -127,24 +174,17 @@ def build_app() -> App:
     @app.route("POST", "/predict")
     def predict_route(request: Request):
         body = request.json()
-        if not isinstance(body, dict):
-            raise HttpError(400, "invalid_request", "ожидается объект")
-        name, version, features = body.get("model_name"), body.get("model_version"), body.get("features")
-        if not isinstance(name, str) or not isinstance(version, (str, int)) or isinstance(version, bool):
-            raise HttpError(400, "invalid_request", "model_name/model_version")
+        name, version = _model_ref(body)
+        features = body.get("features")
         if not isinstance(features, dict):
             raise HttpError(400, "invalid_request", "features")
-        return 200, {"probability": predict(name, str(version), features)}
+        return 200, {"probability": predict(name, version, features)}
 
-    @app.route("GET", "/models/{name}/{version}")
-    def model_info(request: Request):
-        try:
-            _, order = load(request.params["name"], request.params["version"])
-        except ModelNotFound as error:
-            raise HttpError(404, "model_not_found", str(error)) from error
-        except (OSError, ValueError) as error:
-            raise HttpError(503, "model_unavailable", str(error)) from error
-        return 200, {"model_name": request.params["name"], "model_version": request.params["version"], "feature_order": order}
+    @app.route("POST", "/load")
+    def load_route(request: Request):
+        name, version = _model_ref(request.json())
+        _, order = _load_or_raise(name, version)
+        return 200, {"model_name": name, "model_version": version, "feature_order": order}
 
     return app
 

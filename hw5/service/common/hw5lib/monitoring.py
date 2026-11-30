@@ -195,7 +195,8 @@ def labels_and_quality(cur, clock: dict) -> tuple[dict[str, int], dict[str, Any]
         auc = _roc_auc(pairs)
         by_version.setdefault(name, {})[version] = {
             "n": len(pairs),
-            "log_loss": _log_loss(pairs) if pairs else None,
+            # пустой или одноклассовый набор: not_assessed, обе метрики null
+            "log_loss": _log_loss(pairs) if auc is not None else None,
             "roc_auc": auc,
             "status": "ok" if auc is not None else "not_assessed",
         }
@@ -279,7 +280,7 @@ def evaluate_alerts(cur, redis_client, report: dict[str, Any] | None = None) -> 
         and drift["reference"]["n"] >= MIN_OBSERVATIONS
         and drift["current"]["n"] >= MIN_OBSERVATIONS
     ):
-        _open(cur, "drift", "critical", f"half_l1={drift['statistic']:.4f}>=0.20 on {clock['now'].isoformat()}")
+        _open(cur, "drift", "critical", f"half_l1={drift['statistic']:.2f}>=0.20")
 
     health = report["stream_health"] if report else stream_health(redis_client)
     if health["oldest_pending_idle_seconds"] >= LAG_SECONDS:

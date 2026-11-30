@@ -46,8 +46,11 @@ Handler = Callable[[Request], tuple[int, Any]]
 
 
 class App:
-    def __init__(self, name: str) -> None:
+    def __init__(self, name: str, failure_code: str = "internal_error", failure_status: int = 500) -> None:
         self.name = name
+        # необработанный сбой отвечает объявленным кодом ошибки сервиса
+        self.failure_code = failure_code
+        self.failure_status = failure_status
         self.routes: list[tuple[str, re.Pattern[str], Handler]] = []
 
     def route(self, method: str, pattern: str) -> Callable[[Handler], Handler]:
@@ -77,10 +80,12 @@ class App:
                 return error.status, {"error": {"code": error.code, "message": error.message}}
             except Exception as error:  # noqa: BLE001
                 log.error("unhandled error: %s\n%s", error, traceback.format_exc())
-                return 500, {"error": {"code": "internal_error", "message": str(error)[:300]}}
+                return self.failure_status, {
+                    "error": {"code": self.failure_code, "message": f"{type(error).__name__}: {str(error)[:200]}"}
+                }
         if path_matched:
             return 405, {"error": {"code": "method_not_allowed", "message": method}}
-        return 404, {"error": {"code": "not_found", "message": path}}
+        return 404, {"error": {"code": "invalid_request", "message": "unknown endpoint " + path}}
 
     def serve(self, port: int) -> None:
         app = self

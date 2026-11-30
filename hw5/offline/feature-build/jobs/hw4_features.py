@@ -97,8 +97,9 @@ def features(raw, snapshots: list[str]):
         .withColumn("amount", (F.col("quantity").cast(T.DecimalType(20, 0)) * F.col("unit_price")))
     )
     spark = raw.sparkSession
-    dates = spark.createDataFrame([(s,) for s in snapshots], "as_of string").withColumn(
-        "as_of_date", F.to_date("as_of")
+    # as_of в Parquet — метка снимка YYYY-MM-DDTHH:MM:SS (как в request.json)
+    dates = spark.createDataFrame([(f"{s}T00:00:00", s) for s in snapshots], "as_of string, day string").select(
+        "as_of", F.to_date("day").alias("as_of_date")
     )
     joined = rows.crossJoin(F.broadcast(dates)).where(F.col("day") < F.col("as_of_date"))
     in90 = F.col("day") >= F.date_sub(F.col("as_of_date"), 90)
