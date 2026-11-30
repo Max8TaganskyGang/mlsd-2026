@@ -1,0 +1,11 @@
+{
+  "identities": [
+    {
+      "name": "hw5",
+      "credentials": [
+        {"accessKey": "hw5-local", "secretKey": "hw5-local-only"}
+      ],
+      "actions": ["Admin", "Read", "Write", "List", "Tagging"]
+    }
+  ]
+}

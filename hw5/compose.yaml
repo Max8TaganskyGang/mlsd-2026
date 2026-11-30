@@ -1,0 +1,389 @@
+# HW5: поток транзакций и мониторинг данных (контракт hw5-stream-v1).
+# Наружу публикуется только gateway:8080. Вход монтируется read-only в /input.
+
+x-input: &input-volume
+  type: bind
+  source: ${HW5_INPUT_DIR:-${HW4_INPUT_DIR:-./input}}
+  target: /input
+  read_only: true
+
+x-s3-env: &s3-env
+  S3_ENDPOINT: http://seaweedfs:8333
+  S3_ACCESS_KEY: hw5-local
+  S3_SECRET_KEY: hw5-local-only
+  S3_REGION: us-east-1
+  HW4_BUCKET: hw4
+
+x-app-env: &app-env
+  HW5_PG_DSN: postgresql://hw:hw@postgres:5432/hw
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+  MLFLOW_TRACKING_URI: http://mlflow:5000
+  MODEL_SERVICE_URL: http://model-service:8082
+  FEATURE_SERVICE_URL: http://feature-service:8081
+  HW5_INPUT_PATH: /input
+  HW5_MODELS_CONFIG: /app/config/models.json
+  LOG_LEVEL: INFO
+
+x-app-build: &app-build
+  context: .
+  dockerfile: service/Dockerfile
+
+x-airflow-common: &airflow-common
+  build:
+    context: ./offline/feature-build
+  image: hw5-airflow:local
+  environment: &airflow-env
+    <<: *s3-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://hw:hw@postgres/airflow
+    AIRFLOW__CORE__FERNET_KEY: "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+    AIRFLOW__CORE__PARALLELISM: "2"
+    AIRFLOW__CORE__MAX_ACTIVE_TASKS_PER_DAG: "2"
+    AIRFLOW__SCHEDULER__DAG_DIR_LIST_INTERVAL: "10"
+    AIRFLOW__API__AUTH_BACKENDS: airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session
+    AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "false"
+    AIRFLOW__WEBSERVER__SECRET_KEY: "hw5-local-airflow-secret-key"
+    AIRFLOW__WEBSERVER__WORKERS: "2"
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+    SPARK_MASTER_URL: spark://spark-master:7077
+    SPARK_DRIVER_HOST: airflow-scheduler
+    SPARK_DRIVER_MEMORY: 512m
+    SPARK_EXECUTOR_MEMORY: 768m
+    SPARK_EXECUTOR_CORES: "1"
+    SPARK_CORES_MAX: "1"
+    SPARK_SHUFFLE_PARTITIONS: "4"
+    HW4_SPARK_JOB: /opt/airflow/spark_jobs/hw4_features.py
+  user: "50000:0"
+  depends_on:
+    postgres:
+      condition: service_healthy
+
+services:
+  postgres:
+    image: postgres:16.6-bookworm@sha256:557fea37a744d5f4c8faab304b0a90858b53ab119735a88c131fd19dab802f36
+    environment:
+      POSTGRES_USER: hw
+      POSTGRES_PASSWORD: hw
+      POSTGRES_DB: hw
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./service/postgres/init.sql:/docker-entrypoint-initdb.d/10-init.sql:ro
+    healthcheck:
+      # TCP-проверка: временный сервер initdb слушает только unix-сокет
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U hw -d hw && PGPASSWORD=hw psql -h 127.0.0.1 -U hw -d mlflow -c 'select 1' >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+    restart: unless-stopped
+
+  redis:
+    image: redis:7.4.2-alpine@sha256:02419de7eddf55aa5bcf49efb74e88fa8d931b4d77c07eff8a6b2144472b6952
+    # AOF с fsync на каждую запись + RDB: записи потоков, consumer groups и
+    # PEL переживают остановку/перезапуск на сохранённом томе.
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "always", "--save", "60", "1"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.48@sha256:4e61d15fd35994cb1e43e1e553dff106794841fd9a99ade2fc8c8bfce4d7872d
+    command:
+      - server
+      - -dir=/data
+      - -s3
+      - -s3.port=8333
+      - -s3.config=/seaweedfs-config/s3.json
+      - -ip=seaweedfs
+      - -ip.bind=0.0.0.0
+      - -master.volumeSizeLimitMB=100
+    volumes:
+      - seaweedfs-data:/data
+      - ./service/seaweedfs/s3.json:/seaweedfs-config/s3.json:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9333/cluster/status && wget -q -O /dev/null http://127.0.0.1:8333/healthz"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+      start_period: 15s
+    restart: unless-stopped
+
+  spark-master:
+    build:
+      context: ./offline/spark
+    image: hw5-spark:local
+    environment:
+      SPARK_ROLE: master
+      SPARK_MASTER_HOST: spark-master
+      SPARK_MASTER_PORT: "7077"
+      SPARK_MASTER_WEBUI_PORT: "8080"
+      SPARK_DAEMON_MEMORY: 512m
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/json/', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 15s
+    restart: unless-stopped
+
+  spark-worker:
+    build:
+      context: ./offline/spark
+    image: hw5-spark:local
+    environment:
+      SPARK_ROLE: worker
+      SPARK_MASTER_HOST: spark-master
+      SPARK_MASTER_PORT: "7077"
+      SPARK_WORKER_CORES: "1"
+      SPARK_WORKER_MEMORY: 1536m
+      SPARK_WORKER_WEBUI_PORT: "8081"
+      SPARK_DAEMON_MEMORY: 256m
+    depends_on:
+      spark-master:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+    restart: unless-stopped
+
+  airflow-init:
+    <<: *airflow-common
+    entrypoint: /bin/bash
+    command:
+      - -lc
+      - |
+        set -euo pipefail
+        airflow db migrate
+        airflow users create --username airflow --password airflow \
+          --firstname Local --lastname User --role Admin --email airflow@example.com || true
+    restart: "no"
+
+  airflow-webserver:
+    <<: *airflow-common
+    command: webserver
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "-s", "-o", "/dev/null", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 30s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  airflow-scheduler:
+    <<: *airflow-common
+    command: scheduler
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "-s", "-o", "/dev/null", "http://localhost:8974/health"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 40s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+      seaweedfs:
+        condition: service_healthy
+      spark-worker:
+        condition: service_healthy
+    restart: unless-stopped
+
+  feature-build:
+    <<: *airflow-common
+    entrypoint: ["python", "/opt/airflow/hw5/trigger.py"]
+    command: []
+    environment:
+      <<: *airflow-env
+      HW5_INPUT_PATH: /input
+      AIRFLOW_API: http://airflow-webserver:8080/api/v1
+      AIRFLOW_USER: airflow
+      AIRFLOW_PASSWORD: airflow
+    volumes:
+      - *input-volume
+    depends_on:
+      airflow-webserver:
+        condition: service_healthy
+      airflow-scheduler:
+        condition: service_healthy
+      seaweedfs:
+        condition: service_healthy
+      spark-worker:
+        condition: service_healthy
+    restart: "no"
+
+  feature-loader:
+    build: *app-build
+    image: hw5-app:local
+    command: ["python", "/app/offline/feature-loader/load.py"]
+    environment:
+      <<: [*app-env, *s3-env]
+    depends_on:
+      feature-build:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    restart: "no"
+
+  mlflow:
+    build:
+      context: ./service/mlflow
+    image: hw5-mlflow:local
+    environment:
+      MLFLOW_BACKEND_URI: postgresql://hw:hw@postgres:5432/mlflow
+      MLFLOW_ARTIFACTS_DESTINATION: s3://hw4/mlflow
+      MLFLOW_S3_ENDPOINT_URL: http://seaweedfs:8333
+      AWS_ACCESS_KEY_ID: hw5-local
+      AWS_SECRET_ACCESS_KEY: hw5-local-only
+      AWS_DEFAULT_REGION: us-east-1
+      MLFLOW_REGISTER_URI: http://127.0.0.1:5000
+      HW5_MODELS_DIR: /models
+      MLFLOW_WORKERS: "2"
+    volumes:
+      - ./models:/models:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      seaweedfs:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/hw5-registered && python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=3)\""]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 30s
+    restart: unless-stopped
+
+  model-service:
+    build: *app-build
+    image: hw5-app:local
+    command: ["python", "/app/service/model-service/app.py"]
+    environment:
+      <<: *app-env
+      PORT: "8082"
+    depends_on:
+      mlflow:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8082/health', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 5s
+    restart: unless-stopped
+
+  feature-service:
+    build: *app-build
+    image: hw5-app:local
+    command: ["python", "/app/service/feature-service/app.py"]
+    environment:
+      <<: *app-env
+      PORT: "8081"
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/health', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 5s
+    restart: unless-stopped
+
+  stream-worker:
+    build: *app-build
+    image: hw5-app:local
+    command: ["python", "/app/service/stream-worker/app.py"]
+    environment:
+      <<: *app-env
+      PORT: "8083"
+      HW5_CONSUMER: stream-worker
+    volumes:
+      - *input-volume
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8083/health', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 5s
+    restart: unless-stopped
+
+  monitor:
+    build: *app-build
+    image: hw5-app:local
+    command: ["python", "/app/service/monitor/app.py"]
+    environment:
+      <<: *app-env
+      PORT: "8084"
+    volumes:
+      - *input-volume
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8084/health', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 5s
+    restart: unless-stopped
+
+  gateway:
+    build: *app-build
+    image: hw5-app:local
+    command: ["python", "/app/service/gateway/app.py"]
+    environment:
+      <<: *app-env
+      PORT: "8080"
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      feature-build:
+        condition: service_completed_successfully
+      feature-loader:
+        condition: service_completed_successfully
+      feature-service:
+        condition: service_healthy
+      model-service:
+        condition: service_healthy
+      stream-worker:
+        condition: service_healthy
+      monitor:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 5s
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+  redis-data:
+  seaweedfs-data:

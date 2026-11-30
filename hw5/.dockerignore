@@ -1,0 +1,7 @@
+data
+input
+models
+**/__pycache__
+**/*.pyc
+.git
+*.md
