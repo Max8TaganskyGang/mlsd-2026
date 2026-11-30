@@ -102,7 +102,10 @@ class App:
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
-                self.wfile.write(data)
+                try:
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    log.debug("client closed connection before the response")
 
             do_GET = _handle
             do_POST = _handle

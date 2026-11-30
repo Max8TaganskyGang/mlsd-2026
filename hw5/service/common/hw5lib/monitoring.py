@@ -280,7 +280,8 @@ def evaluate_alerts(cur, redis_client, report: dict[str, Any] | None = None) -> 
         and drift["reference"]["n"] >= MIN_OBSERVATIONS
         and drift["current"]["n"] >= MIN_OBSERVATIONS
     ):
-        _open(cur, "drift", "critical", f"half_l1={drift['statistic']:.2f}>=0.20")
+        # статистика в причине — полной точностью (repr float), сверяется с отчётом с допуском 1e-9
+        _open(cur, "drift", "critical", f"half_l1={drift['statistic']!r}>=0.20")
 
     health = report["stream_health"] if report else stream_health(redis_client)
     if health["oldest_pending_idle_seconds"] >= LAG_SECONDS:

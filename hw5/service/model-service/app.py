@@ -169,7 +169,7 @@ def build_app() -> App:
             _get(settings.MLFLOW_URL.rstrip("/") + "/health", timeout=3)
         except OSError:
             return 503, {"status": "mlflow_unavailable"}
-        return 200, {"status": "ok", "loaded": [f"{n}:{v}" for n, v in _cache]}
+        return 200, {"status": "ok", "loaded": sorted({f"{key[0]}:{key[1]}" for key in _cache})}
 
     @app.route("POST", "/predict")
     def predict_route(request: Request):
